@@ -343,7 +343,7 @@ namespace SesUygulamasi
             this.dlgMetinAc.Filter = "Metin dosyası|*.txt";
             this.dlgMetinAc.Title = "Okunacak metni seçin";
             this.dlgKaydet.Title = "Kaydet";
-            this.dlgModelKlasoru.Description = "Vosk Türkçe model klasörünü seçin (içinde am, conf, graph klasörleri olmalı)";
+            this.dlgModelKlasoru.Description = "Vosk Türkçe model klasörünü seçin (içinde final.mdl dosyası olan klasör)";
             this.dlgModelKlasoru.UseDescriptionForTitle = true;
             this.AutoScaleDimensions = new System.Drawing.SizeF(96F, 96F);
             this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi;

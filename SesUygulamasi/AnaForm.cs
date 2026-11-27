@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using SesUygulamasi.Modeller;
 using SesUygulamasi.Servisler;
+using SesUygulamasi.Yardimcilar;
 
 namespace SesUygulamasi
 {
@@ -16,10 +19,18 @@ namespace SesUygulamasi
         private static readonly Color HazirRengi = Color.FromArgb(127, 140, 141);
         private static readonly Color OkumaRengi = Color.FromArgb(39, 174, 96);
         private static readonly Color DuraklamaRengi = Color.FromArgb(230, 126, 34);
+        private static readonly Color DinlemeRengi = Color.FromArgb(192, 57, 43);
+        private static readonly Color YuklemeRengi = Color.FromArgb(52, 120, 246);
 
         private MetinOkuyucu okuyucu;
         private int sonVurguBaslangic = -1;
         private int sonVurguUzunluk;
+        private const string ModelIndirmeAdresi = "https://alphacephei.com/vosk/models";
+
+        private readonly KonusmaTanima tanima = new KonusmaTanima();
+        private readonly List<TanimaKaydi> tanimaKayitlari = new List<TanimaKaydi>();
+        private bool modelYukleniyor;
+        private bool mikrofonVar;
 
         public AnaForm()
         {
@@ -36,11 +47,23 @@ namespace SesUygulamasi
             trkSeviye.ValueChanged += TrkSeviye_ValueChanged;
             Shown += AnaForm_Shown;
             FormClosing += AnaForm_FormClosing;
+            btnModelSec.Click += BtnModelSec_Click;
+            btnDinle.Click += BtnDinle_Click;
+            btnDinlemeDurdur.Click += BtnDinlemeDurdur_Click;
+            btnYaziTemizle.Click += BtnYaziTemizle_Click;
+            btnYaziKaydet.Click += BtnYaziKaydet_Click;
+            btnAktar.Click += BtnAktar_Click;
+            tanima.KismiSonuc += Tanima_KismiSonuc;
+            tanima.CumleTanindi += Tanima_CumleTanindi;
+            tanima.SesSeviyesi += Tanima_SesSeviyesi;
+            tanima.DinlemeBitti += Tanima_DinlemeBitti;
         }
 
         private void AnaForm_Shown(object sender, EventArgs e)
         {
             SesleriYukle();
+            MikrofonlariYukle();
+            KayitliModeliYukle();
             AktifIslemiGoster();
         }
 
@@ -282,6 +305,12 @@ namespace SesUygulamasi
             btnWavKaydet.Enabled = okumaVar && durum == OkumaDurumu.Hazir;
             btnMetinAc.Enabled = durum == OkumaDurumu.Hazir;
 
+            bool dinliyor = tanima.Dinliyor;
+            btnDinle.Enabled = !dinliyor && !modelYukleniyor;
+            btnDinlemeDurdur.Enabled = dinliyor;
+            btnModelSec.Enabled = !dinliyor && !modelYukleniyor;
+            cmbMikrofonlar.Enabled = !dinliyor;
+
             string yazi;
             Color renk;
             if (durum == OkumaDurumu.Okunuyor)
@@ -299,6 +328,25 @@ namespace SesUygulamasi
                 yazi = "Aktif işlem: Yok (hazır)";
                 renk = HazirRengi;
             }
+
+            if (modelYukleniyor)
+            {
+                yazi = "Aktif işlem: Konuşma modeli yükleniyor...";
+                renk = YuklemeRengi;
+            }
+            if (dinliyor)
+            {
+                yazi = "Aktif işlem: Dinleniyor... (konuşmaya başlayabilirsiniz)";
+                if (durum == OkumaDurumu.Okunuyor)
+                {
+                    yazi = "Aktif işlem: Dinleniyor ve metin okunuyor";
+                }
+                else if (durum == OkumaDurumu.Duraklatildi)
+                {
+                    yazi = "Aktif işlem: Dinleniyor (okuma duraklatıldı)";
+                }
+                renk = DinlemeRengi;
+            }
             lblAktif.Text = yazi;
             lblAktif.BackColor = renk;
         }
@@ -315,12 +363,251 @@ namespace SesUygulamasi
             }
         }
 
+        private void MikrofonlariYukle()
+        {
+            cmbMikrofonlar.Items.Clear();
+            try
+            {
+                foreach (string mikrofon in KonusmaTanima.Mikrofonlar())
+                {
+                    cmbMikrofonlar.Items.Add(mikrofon);
+                }
+            }
+            catch (Exception ex)
+            {
+                lblBilgi.Text = "Mikrofonlar listelenemedi: " + ex.Message;
+            }
+
+            if (cmbMikrofonlar.Items.Count > 0)
+            {
+                cmbMikrofonlar.SelectedIndex = 0;
+                mikrofonVar = true;
+            }
+            else
+            {
+                cmbMikrofonlar.Items.Add("Mikrofon bulunamadı");
+                cmbMikrofonlar.SelectedIndex = 0;
+                mikrofonVar = false;
+            }
+        }
+
+        private async void KayitliModeliYukle()
+        {
+            string klasor = KonusmaTanima.ModelKlasorunuBul(AyarDeposu.ModelKlasoruOku());
+            if (klasor == null)
+            {
+                klasor = KonusmaTanima.ModelKlasorunuBul(Path.Combine(Application.StartupPath, "model"));
+            }
+
+            if (klasor == null)
+            {
+                ModelDurumunuYaz("Model: seçilmedi", false);
+                return;
+            }
+            await ModeliYukleAsync(klasor, false);
+        }
+
+        private async Task ModeliYukleAsync(string klasor, bool hataGoster)
+        {
+            modelYukleniyor = true;
+            ModelDurumunuYaz("Model yükleniyor: " + Path.GetFileName(klasor), true);
+            AktifIslemiGoster();
+
+            try
+            {
+                await tanima.ModelYukleAsync(klasor);
+                AyarDeposu.ModelKlasoruKaydet(klasor);
+                ModelDurumunuYaz("Model hazır: " + Path.GetFileName(klasor), true);
+                lblBilgi.Text = "Konuşma modeli yüklendi. \"Dinlemeye Başla\" ile konuşabilirsiniz.";
+            }
+            catch (Exception ex)
+            {
+                ModelDurumunuYaz("Model yüklenemedi", false);
+                if (hataGoster)
+                {
+                    MessageBox.Show("Konuşma tanıma modeli yüklenemedi:\n" + ex.Message, "Model Hatası",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            finally
+            {
+                modelYukleniyor = false;
+                AktifIslemiGoster();
+            }
+        }
+
+        private void ModelDurumunuYaz(string metin, bool iyi)
+        {
+            lblModel.Text = metin;
+            lblModel.ForeColor = iyi ? Color.FromArgb(39, 174, 96) : Color.FromArgb(192, 57, 43);
+        }
+
+        private async void BtnModelSec_Click(object sender, EventArgs e)
+        {
+            if (dlgModelKlasoru.ShowDialog() != DialogResult.OK)
+            {
+                return;
+            }
+
+            string klasor = KonusmaTanima.ModelKlasorunuBul(dlgModelKlasoru.SelectedPath);
+            if (klasor == null)
+            {
+                MessageBox.Show("Seçilen klasör bir Vosk modeli değil. Model klasörünün içinde \"final.mdl\" dosyası olmalı.\n\n" +
+                    "Türkçe modeli (vosk-model-small-tr-0.3) indirip zip dosyasını çıkardıktan sonra o klasörü seçin.",
+                    "Geçersiz Model Klasörü", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            await ModeliYukleAsync(klasor, true);
+        }
+
+        private void BtnDinle_Click(object sender, EventArgs e)
+        {
+            if (!mikrofonVar)
+            {
+                MessageBox.Show("Bilgisayarda mikrofon bulunamadı. Bir mikrofon takıp programı yeniden açın.",
+                    "Mikrofon Yok", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            if (!tanima.ModelHazir)
+            {
+                DialogResult cevap = MessageBox.Show("Konuşma tanıma için Türkçe Vosk modeli gerekli ve henüz yüklenmedi.\n\n" +
+                    "1) vosk-model-small-tr-0.3 modelini indirin\n" +
+                    "2) zip dosyasını bir klasöre çıkarın\n" +
+                    "3) \"Model Klasörü Seç\" ile o klasörü seçin\n\n" +
+                    "İndirme sayfası açılsın mı?", "Model Bulunamadı", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                if (cevap == DialogResult.Yes)
+                {
+                    Process.Start(new ProcessStartInfo { FileName = ModelIndirmeAdresi, UseShellExecute = true });
+                }
+                return;
+            }
+
+            try
+            {
+                tanima.Baslat(cmbMikrofonlar.SelectedIndex);
+                lblBilgi.Text = "Dinleniyor... Konuşmayı bitirince \"Durdur\" butonuna basın.";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Mikrofona erişilemedi.\n\n" +
+                    "- Mikrofonun takılı olduğundan emin olun.\n" +
+                    "- Windows Ayarlar > Gizlilik ve güvenlik > Mikrofon bölümünden masaüstü uygulamalarına izin verin.\n" +
+                    "- Mikrofonu kullanan başka bir program varsa kapatın.\n\n" +
+                    "Ayrıntı: " + ex.Message, "Mikrofon Hatası", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            AktifIslemiGoster();
+        }
+
+        private void BtnDinlemeDurdur_Click(object sender, EventArgs e)
+        {
+            tanima.Durdur();
+            btnDinlemeDurdur.Enabled = false;
+            lblBilgi.Text = "Dinleme durduruluyor...";
+        }
+
+        private void Tanima_KismiSonuc(string metin)
+        {
+            lblAnlik.Text = metin.Length > 0 ? "Duyulan: " + metin + "..." : "";
+        }
+
+        private void Tanima_CumleTanindi(string cumle)
+        {
+            string yazilacak = char.ToUpper(cumle[0]) + cumle.Substring(1) + ". ";
+            rtbYazi.AppendText(yazilacak);
+            rtbYazi.ScrollToCaret();
+
+            TanimaKaydi kayit = new TanimaKaydi(cumle);
+            tanimaKayitlari.Add(kayit);
+            lstGecmis.Items.Insert(0, kayit.ToString());
+            lblAnlik.Text = "";
+        }
+
+        private void Tanima_SesSeviyesi(int seviye)
+        {
+            prgSesSeviyesi.Value = Math.Max(0, Math.Min(100, seviye));
+        }
+
+        private void Tanima_DinlemeBitti(string hata)
+        {
+            AktifIslemiGoster();
+            if (hata != null)
+            {
+                lblBilgi.Text = "Mikrofon kaydı beklenmedik şekilde durdu.";
+                MessageBox.Show("Mikrofon kaydı durdu:\n" + hata + "\n\nMikrofon çıkarılmış olabilir.", "Mikrofon Hatası",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                lblBilgi.Text = "Dinleme durduruldu.";
+            }
+        }
+
+        private void BtnYaziTemizle_Click(object sender, EventArgs e)
+        {
+            rtbYazi.Clear();
+            lstGecmis.Items.Clear();
+            tanimaKayitlari.Clear();
+            lblAnlik.Text = "";
+            lblBilgi.Text = "Yazı alanı temizlendi.";
+        }
+
+        private void BtnYaziKaydet_Click(object sender, EventArgs e)
+        {
+            if (rtbYazi.TextLength == 0)
+            {
+                MessageBox.Show("Kaydedilecek yazı yok.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            dlgKaydet.Filter = "Metin dosyası|*.txt";
+            dlgKaydet.FileName = "konusma_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".txt";
+            if (dlgKaydet.ShowDialog() != DialogResult.OK)
+            {
+                return;
+            }
+
+            try
+            {
+                List<string> satirlar = new List<string>();
+                satirlar.Add(rtbYazi.Text.Trim());
+                satirlar.Add("");
+                satirlar.Add("Tanınan cümleler:");
+                foreach (TanimaKaydi kayit in tanimaKayitlari)
+                {
+                    satirlar.Add(kayit.ToString());
+                }
+                File.WriteAllLines(dlgKaydet.FileName, satirlar);
+                lblBilgi.Text = "Yazı kaydedildi: " + Path.GetFileName(dlgKaydet.FileName);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Dosya kaydedilemedi:\n" + ex.Message, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void BtnAktar_Click(object sender, EventArgs e)
+        {
+            if (rtbYazi.TextLength == 0)
+            {
+                return;
+            }
+            if (okuyucu != null && okuyucu.Durum != OkumaDurumu.Hazir)
+            {
+                MessageBox.Show("Önce devam eden okumayı durdurun.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            rtbMetin.Text = rtbYazi.Text.Trim();
+            lblBilgi.Text = "Tanınan yazı okuma alanına aktarıldı, \"Oku\" ile sesli dinleyebilirsiniz.";
+        }
+
         private void AnaForm_FormClosing(object sender, FormClosingEventArgs e)
         {
             if (okuyucu != null)
             {
                 okuyucu.Dispose();
             }
+            tanima.Dispose();
         }
     }
 }
